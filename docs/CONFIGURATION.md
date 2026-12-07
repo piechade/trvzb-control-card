@@ -40,6 +40,16 @@ schedule_entities:
 
 Use the existing entities for your valve. If a schedule or timer control is missing from Home Assistant, check that it is enabled on the device's entity list and that your firmware and Zigbee2MQTT versions support it.
 
+## Temperature changes in Auto mode
+
+In Auto mode, the card's + and − buttons start the valve's timer, and the schedule continues at its next change. To end such a change sooner, give its longest duration in minutes, from 1 to 1440:
+
+```yaml
+override_minutes: 60
+```
+
+A schedule change within that time still ends it earlier.
+
 ## Initial temperature presets
 
 You can create presets in the card or supply them in its configuration:

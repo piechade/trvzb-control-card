@@ -26,6 +26,12 @@ import { createLocalizer, resolveLanguage } from "./localize.js";
 import { entityCandidates, resolveEntityIds } from "./entities.js";
 import { selectableSources, sourceKind } from "./temperature-source.js";
 import {
+  clockAfter,
+  overrideEnd,
+  overrideStart,
+  timerMinutes,
+} from "./override.js";
+import {
   WEEKDAYS,
   PRESET_COLORS,
   validTemperature,
@@ -68,6 +74,14 @@ export class TRVZBControlCard extends HTMLElement {
     const expanded = this._root
       ? [...this._root.querySelectorAll("details[open]")].map((el) => el.id)
       : [];
+    const limit = config.override_minutes;
+    if (
+      limit !== undefined &&
+      !(Number.isInteger(limit) && limit >= 1 && limit <= 1440)
+    )
+      throw new Error(
+        "override_minutes must be a whole number from 1 to 1440.",
+      );
     const base = config.entity.slice("climate.".length);
     if (this._selectedEntity !== config.entity) {
       this._hasSelectedDay = false;
@@ -326,16 +340,30 @@ export class TRVZBControlCard extends HTMLElement {
       target !== null &&
       plan &&
       Math.abs(target - plan.active) > 0.01;
+    // With a time limit the adjustment can end before the next time slot.
+    if (!override && this._targetQueue.pending === null)
+      this._override = undefined;
+    const ending =
+      override && this._config.override_minutes
+        ? this._overrideEnding(target, plan)
+        : undefined;
     this._$("#target-context").textContent = !available
       ? this._t("unavailable")
       : mode === "auto"
         ? override
-          ? next
+          ? ending
             ? this._t("until_then", {
-                time: nextTime,
-                temperature: this._fmt(next.temp),
+                time: ending.time,
+                temperature: this._fmt(ending.temperature),
               })
-            : this._t("until_next")
+            : ending === null
+              ? this._t("until_timer_end")
+              : next
+                ? this._t("until_then", {
+                    time: nextTime,
+                    temperature: this._fmt(next.temp),
+                  })
+                : this._t("until_next")
           : plan
             ? this._t("scheduled_preset", {
                 name: this._name(preset(plan.active)),
@@ -364,7 +392,11 @@ export class TRVZBControlCard extends HTMLElement {
       ? this._t("connection_required")
       : mode === "auto"
         ? override
-          ? this._t("resume_next")
+          ? ending
+            ? this._t("resume_at", { time: ending.time })
+            : ending === null
+              ? ""
+              : this._t("resume_next")
           : next
             ? this._t("next_temperature", { temperature: this._fmt(next.temp) })
             : plan
@@ -608,6 +640,59 @@ export class TRVZBControlCard extends HTMLElement {
       Number(this._entity("timerDuration")?.state) > 0
     );
   }
+  // When the current Auto adjustment ends, or null while its start is unknown.
+  _overrideEnding(target, plan) {
+    const limit = this._config.override_minutes;
+    const now = Date.now();
+    // While this card sends an adjustment, its timer starts now.
+    const sending = this._targetQueue.pending !== null;
+    const known = this._override?.target === target;
+    // A start older than the limit means a newer adjustment to the same
+    // temperature; look it up again, at most once a minute.
+    const stale =
+      known &&
+      now - this._override.start > (limit + 1) * 60000 &&
+      now - (this._override.checked ?? 0) > 60000;
+    if (!sending && (!known || stale)) this._loadOverrideStart(target);
+    const start = sending ? now : (this._override.start ?? NaN);
+    const clock = this._clock();
+    const end = overrideEnd({
+      elapsed: (now - start) / 60000,
+      limit,
+      plan,
+      clock,
+    });
+    if (!end) return null;
+    const at = clockAfter(clock, end.inMinutes);
+    return {
+      time: `${at.offset ? this._dayName(at.day, true) + ", " : ""}${formatClockTime(timeOfDay(at.minute), this._use12Hours)}`,
+      temperature: end.temperature,
+    };
+  }
+  // An adjustment made elsewhere: find its start in the climate history.
+  async _loadOverrideStart(target) {
+    this._override = { target, start: null, checked: Date.now() };
+    try {
+      const history = await this._hass.callWS({
+        type: "history/history_during_period",
+        start_time: new Date(
+          Date.now() - (this._config.override_minutes + 5) * 60000,
+        ).toISOString(),
+        entity_ids: [this._ids.climate],
+        include_start_time_state: true,
+        significant_changes_only: false,
+        minimal_response: false,
+        no_attributes: false,
+      });
+      const start = overrideStart(history?.[this._ids.climate], target);
+      if (start !== null && this._override.target === target) {
+        this._override.start = start;
+        this._renderControl();
+      }
+    } catch {
+      /* Without history the card says the timer is running. */
+    }
+  }
   _reportedTarget() {
     const value = this._entity("climate")?.attributes.temperature;
     return Number.isFinite(value) ? value : null;
@@ -622,16 +707,12 @@ export class TRVZBControlCard extends HTMLElement {
       throw new Error(this._t("connection_required"));
     if (mode === "auto") {
       const clock = this._clock();
-      const next = scheduleNow(this._raw(), clock).next;
-      const minutes = next
-        ? Math.ceil(
-            next.offset * 1440 +
-              next.minute -
-              clock.minute -
-              (clock.second || 0) / 60,
-          )
-        : 0;
-      if (minutes < 1 || minutes > 1440)
+      const minutes = timerMinutes(
+        this._config.override_minutes,
+        scheduleNow(this._raw(), clock),
+        clock,
+      );
+      if (!(minutes >= 1 && minutes <= 1440))
         throw new Error(this._t("override_duration_unavailable"));
       if (
         !this._entity("timerTarget") ||
@@ -654,6 +735,7 @@ export class TRVZBControlCard extends HTMLElement {
         entity_id: this._ids.timerMode,
         option: "timer",
       });
+      this._override = { target: value, start: Date.now() };
       await this._waitFor(
         () =>
           this._timerConfigured() &&

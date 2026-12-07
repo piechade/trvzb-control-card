@@ -575,6 +575,7 @@ import { chromium } from "playwright";
         entity: "climate.bedroom_radiator",
         card_id: "bedroom",
         dashboard: "dashboard-temperature",
+        override_minutes: 60,
       });
       const hass = {
         states,
@@ -628,6 +629,56 @@ import { chromium } from "playwright";
         ]),
       "Auto adjustment must use the property-named timer entities: " +
         JSON.stringify(timerWrites),
+    );
+    // override_minutes limits the timer; the card names when it ends, for
+    // its own adjustment, one found in the history, and one it cannot date.
+    const limited = await page.evaluate(async () => {
+      const root = window.bedroom.shadowRoot;
+      const label = () => root.querySelector("#next-event-label").textContent;
+      const own = label();
+      const hass = window.bedroomHass;
+      const started = Date.now() / 1000 - 20 * 60;
+      const target = window.bedroom._reportedTarget();
+      hass.callWS = async (message) =>
+        message.type === "history/history_during_period"
+          ? {
+              "climate.bedroom_radiator": [
+                { s: "auto", a: { temperature: 16 }, lu: started - 600 },
+                { s: "auto", a: { temperature: target }, lu: started },
+              ],
+            }
+          : Promise.reject(Error("Unexpected request"));
+      window.bedroom._override = undefined;
+      window.bedroom.hass = { ...hass };
+      window.bedroom._renderControl();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const history = label();
+      hass.callWS = async () => {
+        throw Error("Unexpected request");
+      };
+      window.bedroom._override = undefined;
+      window.bedroom.hass = { ...hass };
+      window.bedroom._renderControl();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return {
+        duration: window.deviceWrites.find(([, , data]) =>
+          data.entity_id.endsWith("_temporary_mode_duration"),
+        )?.[2].value,
+        own,
+        history,
+        unknown: label(),
+      };
+    });
+    assert(
+      JSON.stringify(limited) ===
+        JSON.stringify({
+          duration: 60,
+          own: "Until 13:00 · then 16 °C",
+          history: "Until 12:40 · then 16 °C",
+          unknown: "Until the timer ends",
+        }),
+      "override_minutes must limit the timer and name its end: " +
+        JSON.stringify(limited),
     );
     const sourceView = (state) =>
       page.evaluate((state) => {
@@ -722,7 +773,7 @@ import { chromium } from "playwright";
 
     assert(errors.length === 0, errors.join("\n"));
     console.log(
-      "PASS: HTTP preset creation/persistence; 24h default for automatic English locale vs en-US browser; focus stability; two-ended edits; invalid-time retention/save blocking; 12h noon/midnight; format switching; English/Russian/German 320/430/1280 layout with uncut temperature menus; native timer Auto override; immediate rapid target presses with slow confirmations; Manual timer cancellation; failure rollback; Zigbee2MQTT property-named entities and temperature sources; unnamed temperatures shown once; zero real device writes and JS errors.",
+      "PASS: HTTP preset creation/persistence; 24h default for automatic English locale vs en-US browser; focus stability; two-ended edits; invalid-time retention/save blocking; 12h noon/midnight; format switching; English/Russian/German 320/430/1280 layout with uncut temperature menus; native timer Auto override; immediate rapid target presses with slow confirmations; Manual timer cancellation; failure rollback; Zigbee2MQTT property-named entities and temperature sources; time-limited Auto adjustments; unnamed temperatures shown once; zero real device writes and JS errors.",
     );
   } finally {
     await browser.close();

@@ -953,11 +953,13 @@ ha-card {
     off: "Off",
     target_reached: "Target reached",
     until_next: "Until the next time slot",
+    until_timer_end: "Until the timer ends",
     manual_mode: "Manual mode",
     temporary_override: "Temporary override",
     constant_week: "One temperature all week",
     schedule_paused: "Schedule paused",
     resume_next: "Schedule resumes at the next time slot",
+    resume_at: "Schedule resumes at {time}",
     resume_auto: "Switch to Auto to resume the schedule",
     external_sensor: "External sensor",
     internal_sensor: "Built-in sensor",
@@ -1097,11 +1099,13 @@ ha-card {
     off: "\u0412\u044B\u043A\u043B\u044E\u0447\u0435\u043D\u043E",
     target_reached: "\u0422\u0435\u043C\u043F\u0435\u0440\u0430\u0442\u0443\u0440\u0430 \u0434\u043E\u0441\u0442\u0438\u0433\u043D\u0443\u0442\u0430",
     until_next: "\u0414\u043E \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0435\u0433\u043E \u043F\u0435\u0440\u0438\u043E\u0434\u0430",
+    until_timer_end: "\u0414\u043E \u043E\u043A\u043E\u043D\u0447\u0430\u043D\u0438\u044F \u0442\u0430\u0439\u043C\u0435\u0440\u0430",
     manual_mode: "\u0420\u0443\u0447\u043D\u043E\u0439 \u0440\u0435\u0436\u0438\u043C",
     temporary_override: "\u0412\u0440\u0435\u043C\u0435\u043D\u043D\u0430\u044F \u043F\u043E\u043F\u0440\u0430\u0432\u043A\u0430",
     constant_week: "\u041E\u0434\u0438\u043D \u0440\u0435\u0436\u0438\u043C \u043D\u0430 \u0432\u0441\u044E \u043D\u0435\u0434\u0435\u043B\u044E",
     schedule_paused: "\u0420\u0430\u0441\u043F\u0438\u0441\u0430\u043D\u0438\u0435 \u043F\u0440\u0438\u043E\u0441\u0442\u0430\u043D\u043E\u0432\u043B\u0435\u043D\u043E",
     resume_next: "\u0420\u0430\u0441\u043F\u0438\u0441\u0430\u043D\u0438\u0435 \u0432\u0435\u0440\u043D\u0451\u0442\u0441\u044F \u0432 \u0441\u043B\u0435\u0434\u0443\u044E\u0449\u0438\u0439 \u043F\u0435\u0440\u0438\u043E\u0434",
+    resume_at: "\u0420\u0430\u0441\u043F\u0438\u0441\u0430\u043D\u0438\u0435 \u0432\u0435\u0440\u043D\u0451\u0442\u0441\u044F \u0432 {time}",
     resume_auto: "\u0412\u0435\u0440\u043D\u0451\u0442\u0441\u044F \u043F\u043E\u0441\u043B\u0435 \u043F\u0435\u0440\u0435\u043A\u043B\u044E\u0447\u0435\u043D\u0438\u044F \u0432 \u0410\u0432\u0442\u043E",
     external_sensor: "\u0412\u043D\u0435\u0448\u043D\u0438\u0439 \u0434\u0430\u0442\u0447\u0438\u043A",
     internal_sensor: "\u0414\u0430\u0442\u0447\u0438\u043A \u0432 \u0433\u043E\u043B\u043E\u0432\u043A\u0435",
@@ -1245,11 +1249,13 @@ ha-card {
     off: "Aus",
     target_reached: "Soll erreicht",
     until_next: "Bis zum n\xE4chsten Zeitfenster",
+    until_timer_end: "Bis der Timer abl\xE4uft",
     manual_mode: "Manueller Modus",
     temporary_override: "Vor\xFCbergehend ge\xE4ndert",
     constant_week: "Die ganze Woche eine Temperatur",
     schedule_paused: "Zeitplan pausiert",
     resume_next: "Der Zeitplan geht mit dem n\xE4chsten Zeitfenster weiter",
+    resume_at: "Der Zeitplan geht um {time} weiter",
     resume_auto: "Wechsle zu Auto, um den Zeitplan fortzusetzen",
     external_sensor: "Externer Sensor",
     internal_sensor: "Eingebauter Sensor",
@@ -1818,6 +1824,39 @@ ha-card {
     })).filter((option) => !option.disabled || option.value === current);
   }
 
+  // src/override.js
+  var minutesUntil = (next, clock) => next.offset * 1440 + next.minute - clock.minute - (clock.second || 0) / 60;
+  function timerMinutes(limit, plan, clock) {
+    const untilNext = plan?.next ? Math.ceil(minutesUntil(plan.next, clock)) : Infinity;
+    return Math.min(limit ?? Infinity, untilNext);
+  }
+  function overrideEnd({ elapsed, limit, plan, clock }) {
+    if (!Number.isFinite(elapsed) || !plan) return null;
+    const remaining = Math.max(0, limit - elapsed);
+    const untilNext = plan.next ? minutesUntil(plan.next, clock) : Infinity;
+    return remaining < untilNext ? { inMinutes: remaining, temperature: plan.active } : { inMinutes: untilNext, temperature: plan.next.temp };
+  }
+  function clockAfter(clock, minutes) {
+    const total = clock.day * 1440 + clock.minute + (clock.second || 0) / 60 + minutes;
+    return {
+      day: Math.floor(total / 1440) % 7,
+      minute: Math.floor(total % 1440),
+      offset: Math.floor(total / 1440) - clock.day
+    };
+  }
+  function overrideStart(states, target) {
+    let start = null;
+    let previous;
+    for (const entry of states || []) {
+      const value = entry?.a?.temperature;
+      if (value === void 0) continue;
+      if (previous !== void 0 && Math.abs(value - previous) > 0.01)
+        start = Math.abs(value - target) < 0.01 ? entry.lu ?? entry.lc : null;
+      previous = value;
+    }
+    return Number.isFinite(start) && Math.abs(previous - target) < 0.01 ? start * 1e3 : null;
+  }
+
   // src/card.js
   var catalogs = { en: en_default, ru: ru_default, de: de_default };
   var CARD_VERSION = package_default.version;
@@ -1845,6 +1884,11 @@ ha-card {
       if (!config.entity?.startsWith("climate."))
         throw new Error("A climate entity is required.");
       const expanded = this._root ? [...this._root.querySelectorAll("details[open]")].map((el) => el.id) : [];
+      const limit = config.override_minutes;
+      if (limit !== void 0 && !(Number.isInteger(limit) && limit >= 1 && limit <= 1440))
+        throw new Error(
+          "override_minutes must be a whole number from 1 to 1440."
+        );
       const base = config.entity.slice("climate.".length);
       if (this._selectedEntity !== config.entity) {
         this._hasSelectedDay = false;
@@ -2045,7 +2089,13 @@ ha-card {
       const next = plan?.next;
       const nextTime = next ? `${next.offset ? this._dayName(next.day, true) + ", " : ""}${formatClockTime(timeOfDay(next.minute), this._use12Hours)}` : "";
       const override = mode === "auto" && target !== null && plan && Math.abs(target - plan.active) > 0.01;
-      this._$("#target-context").textContent = !available ? this._t("unavailable") : mode === "auto" ? override ? next ? this._t("until_then", {
+      if (!override && this._targetQueue.pending === null)
+        this._override = void 0;
+      const ending = override && this._config.override_minutes ? this._overrideEnding(target, plan) : void 0;
+      this._$("#target-context").textContent = !available ? this._t("unavailable") : mode === "auto" ? override ? ending ? this._t("until_then", {
+        time: ending.time,
+        temperature: this._fmt(ending.temperature)
+      }) : ending === null ? this._t("until_timer_end") : next ? this._t("until_then", {
         time: nextTime,
         temperature: this._fmt(next.temp)
       }) : this._t("until_next") : plan ? this._t("scheduled_preset", {
@@ -2057,7 +2107,7 @@ ha-card {
         time: nextTime,
         name: this._label(preset(next.temp))
       }) : this._t("constant_week") : mode === "heat" ? this._t("schedule_paused") : `${this._t("frost_protection")} \xB7 ${this._fmt(Number(this._entity("frost")?.state))}`;
-      this._$("#next-event-detail").textContent = !available ? this._t("connection_required") : mode === "auto" ? override ? this._t("resume_next") : next ? this._t("next_temperature", { temperature: this._fmt(next.temp) }) : plan ? this._t("constant_temperature", {
+      this._$("#next-event-detail").textContent = !available ? this._t("connection_required") : mode === "auto" ? override ? ending ? this._t("resume_at", { time: ending.time }) : ending === null ? "" : this._t("resume_next") : next ? this._t("next_temperature", { temperature: this._fmt(next.temp) }) : plan ? this._t("constant_temperature", {
         temperature: this._fmt(plan.active)
       }) : this._t("schedule_unavailable") : mode === "heat" ? this._t("resume_auto") : this._t("minimum_temperature", {
         temperature: this._fmt(Number(this._entity("frost")?.state))
@@ -2261,6 +2311,52 @@ ha-card {
     _timerConfigured() {
       return this._entity("climate")?.state === "auto" && this._entity("timerMode")?.state === "timer" && Number(this._entity("timerDuration")?.state) > 0;
     }
+    // When the current Auto adjustment ends, or null while its start is unknown.
+    _overrideEnding(target, plan) {
+      const limit = this._config.override_minutes;
+      const now = Date.now();
+      const sending = this._targetQueue.pending !== null;
+      const known = this._override?.target === target;
+      const stale = known && now - this._override.start > (limit + 1) * 6e4 && now - (this._override.checked ?? 0) > 6e4;
+      if (!sending && (!known || stale)) this._loadOverrideStart(target);
+      const start = sending ? now : this._override.start ?? NaN;
+      const clock = this._clock();
+      const end = overrideEnd({
+        elapsed: (now - start) / 6e4,
+        limit,
+        plan,
+        clock
+      });
+      if (!end) return null;
+      const at = clockAfter(clock, end.inMinutes);
+      return {
+        time: `${at.offset ? this._dayName(at.day, true) + ", " : ""}${formatClockTime(timeOfDay(at.minute), this._use12Hours)}`,
+        temperature: end.temperature
+      };
+    }
+    // An adjustment made elsewhere: find its start in the climate history.
+    async _loadOverrideStart(target) {
+      this._override = { target, start: null, checked: Date.now() };
+      try {
+        const history = await this._hass.callWS({
+          type: "history/history_during_period",
+          start_time: new Date(
+            Date.now() - (this._config.override_minutes + 5) * 6e4
+          ).toISOString(),
+          entity_ids: [this._ids.climate],
+          include_start_time_state: true,
+          significant_changes_only: false,
+          minimal_response: false,
+          no_attributes: false
+        });
+        const start = overrideStart(history?.[this._ids.climate], target);
+        if (start !== null && this._override.target === target) {
+          this._override.start = start;
+          this._renderControl();
+        }
+      } catch {
+      }
+    }
     _reportedTarget() {
       const value = this._entity("climate")?.attributes.temperature;
       return Number.isFinite(value) ? value : null;
@@ -2271,11 +2367,12 @@ ha-card {
         throw new Error(this._t("connection_required"));
       if (mode === "auto") {
         const clock = this._clock();
-        const next = scheduleNow(this._raw(), clock).next;
-        const minutes = next ? Math.ceil(
-          next.offset * 1440 + next.minute - clock.minute - (clock.second || 0) / 60
-        ) : 0;
-        if (minutes < 1 || minutes > 1440)
+        const minutes = timerMinutes(
+          this._config.override_minutes,
+          scheduleNow(this._raw(), clock),
+          clock
+        );
+        if (!(minutes >= 1 && minutes <= 1440))
           throw new Error(this._t("override_duration_unavailable"));
         if (!this._entity("timerTarget") || !this._available(this._entity("timerDuration")) || !this._available(this._entity("timerMode")))
           throw new Error(this._t("timer_entities_required"));
@@ -2291,6 +2388,7 @@ ha-card {
           entity_id: this._ids.timerMode,
           option: "timer"
         });
+        this._override = { target: value, start: Date.now() };
         await this._waitFor(
           () => this._timerConfigured() && Number(this._entity("timerDuration")?.state) === minutes && Math.abs(this._entity("climate")?.attributes.temperature - value) < 0.01
         );
